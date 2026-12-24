@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Канал дежурного — агенты обслуживания сервера</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --bg: #0f1419; --panel: #1a2028; --border: #2a3441;
+    --text: #dfe7ef; --muted: #8b98a9; --accent: #4da3ff;
+    --ok: #3fb96f; --warn: #e0a83c; --bad: #e05c5c;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 -apple-system, "Segoe UI", Roboto, Arial, sans-serif; }
+  .wrap { max-width: 880px; margin: 0 auto; padding: 24px 16px 60px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin-bottom: 18px; }
+  .card { background: var(--panel); border: 1px solid var(--border);
+          border-radius: 10px; padding: 14px 16px; margin-bottom: 14px; }
+  textarea { width: 100%; min-height: 70px; background: #0b0f14; color: var(--text);
+             border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+             font: inherit; resize: vertical; }
+  button { background: var(--accent); color: #04121f; border: 0; border-radius: 8px;
+           padding: 8px 16px; font-weight: 600; cursor: pointer; font-size: 14px; }
+  button.secondary { background: #31404f; color: var(--text); }
+  button.danger { background: var(--bad); color: #1b0505; }
+  button:disabled { opacity: .5; cursor: default; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .state { display: inline-block; padding: 2px 10px; border-radius: 999px;
+           font-size: 12px; font-weight: 600; border: 1px solid var(--border); }
+  .state.investigating { color: var(--accent); }
+  .state.awaiting_approval { color: var(--warn); }
+  .state.awaiting_reply { color: var(--warn); }
+  .state.executing { color: var(--accent); }
+  .state.verifying { color: var(--accent); }
+  .state.done { color: var(--ok); }
+  .state.failed { color: var(--bad); }
+  pre { white-space: pre-wrap; word-break: break-word; background: #0b0f14;
+        border: 1px solid var(--border); border-radius: 8px; padding: 10px;
+        margin: 8px 0; font: 12.5px/1.45 "SF Mono", Consolas, monospace; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .err { color: var(--bad); margin-top: 8px; }
+  .plan-title { color: var(--warn); font-weight: 600; margin-top: 10px; }
+  #tokens { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Канал дежурного</h1>
+  <div class="sub">Задачи для агентов обслуживания сервера. Агент сначала диагностирует и присылает план — изменения на сервере выполняются только после вашего одобрения. Результат независимо перепроверяет verify-агент.</div>
+
+  <div class="card">
+    <textarea id="taskText" placeholder="Например: сайт не открывается, разберись. Или: начисли по 100 бонусов пользователям с оплаченными заказами, кроме тестовых."></textarea>
+    <div class="row" style="margin-top:10px;">
+      <button id="askBtn" onclick="ask()">Поставить задачу</button>
+      <span id="tokens"></span>
+    </div>
+    <div id="askErr" class="err" hidden></div>
+  </div>
+
+  <div id="tasks"></div>
+</div>
+
+<script>
+const STATE_NAMES = {
+  investigating: "диагностика",
+  awaiting_approval: "ждёт одобрения плана",
+  awaiting_reply: "ждёт вашего ответа",
+  executing: "выполняет одобренный план",
+  verifying: "проверяется verify-агентом",
+  done: "выполнено и проверено",
+  failed: "не удалось",
+};
+
+function esc(s) {
+  return (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+async function api(path, body) {
+  const res = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+async function ask() {
+  const box = document.getElementById("askErr");
+  box.hidden = true;
+  const text = document.getElementById("taskText").value.trim();
+  if (!text) { box.textContent = "Опишите задачу."; box.hidden = false; return; }
+  try {
+    await api("/api/ask", { text });
+    document.getElementById("taskText").value = "";
+    await refresh();
+  } catch (e) { box.textContent = e.message; box.hidden = false; }
+}
+
+async function approve(id) {
+  try { await api("/api/approve", { id }); await refresh(); }
+  catch (e) { alert(e.message); }
+}
+
+async function reject(id) {
+  const reason = prompt("Причина отклонения плана:", "");
+  if (reason === null) return;
+  try { await api("/api/reject", { id, reason }); await refresh(); }
+  catch (e) { alert(e.message); }
+}
+
+async function reply(id) {
+  const ta = document.getElementById("reply-" + id);
+  const text = (ta.value || "").trim();
+  if (!text) { alert("Введите ответ."); return; }
+  try { await api("/api/reply", { id, text }); await refresh(); }
+  catch (e) { alert(e.message); }
+}
+
+function taskCard(t) {
+  const st = STATE_NAMES[t.state] || t.state;
+  let html = `<div class="card" id="task-${t.id}">
+    <div class="row" style="justify-content:space-between;">
+      <div class="row"><b>Задача #${t.id}</b>
+        <span class="state ${t.state}">${st}</span>
+        ${t.source === "watcher" ? '<span class="muted">от наблюдателя</span>' : ""}
+      </div>
+      <div class="meta">${esc(t.updated_at || "")}</div>
+    </div>
+    <div class="meta">Поставлена: ${esc(t.created_at || "")} · шагов проверки: ${t.verify_rounds}</div>
+    <pre>${esc(t.message || "…")}</pre>`;
+  if (t.plan && (t.state === "awaiting_approval")) {
+    html += `<div class="plan-title">План изменений — одобрить?</div><pre>${esc(t.plan)}</pre>
+      <div class="row">
+        <button onclick="approve(${t.id})">Одобрить план</button>
+        <button class="danger" onclick="reject(${t.id})">Отклонить</button>
+      </div>`;
+  }
+  if (t.state === "awaiting_reply") {
+    html += `<textarea id="reply-${t.id}" placeholder="Ответ агенту"></textarea>
+      <div class="row" style="margin-top:8px;"><button onclick="reply(${t.id})">Ответить</button></div>`;
+  }
+  html += `</div>`;
+  return html;
+}
+
+async function refresh() {
+  try {
+    const data = await api("/api/tasks");
+    const box = document.getElementById("tasks");
+    box.innerHTML = data.tasks.map(taskCard).join("") ||
+      '<div class="card muted">Задач пока нет.</div>';
+    const tk = await api("/api/tokens");
+    document.getElementById("tokens").textContent =
+      `токены: ${tk.total_in} вход / ${tk.total_out} выход`;
+  } catch (e) { /* канал может ещё не подняться — молча ждём */ }
+}
+
+document.addEventListener("DOMContentLoaded", refresh);
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

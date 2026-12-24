@@ -1,0 +1,89 @@
+# M-Social тестовое задание: пара агентов (ops + verify) и агент-наблюдатель,
+# обслуживающие веб-сервер по SSH, плюс учебный сервер под профилем lab.
+#
+# Быстрый старт:
+#   docker network create target_net
+#   cp .env.example .env  # вписать DEEPSEEK_API_KEY
+#   docker compose up                 # только агент (как при проверке)
+#   docker compose --profile lab up   # агент + учебный сервер target + keygen
+#
+# Сеть target_net — внешняя, её создаёт проверяющий (см. контракт задания).
+
+services:
+  agent:
+    build: ./agent
+    image: msocial-agent
+    container_name: agent
+    restart: unless-stopped
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      TARGET_SSH_HOST: ${TARGET_SSH_HOST:-target}
+      TARGET_SSH_PORT: ${TARGET_SSH_PORT:-22}
+      TARGET_SSH_USER: ${TARGET_SSH_USER:-ops}
+      TARGET_SSH_KEY: ${TARGET_SSH_KEY:-/keys/id_ed25519}
+      CHANNEL_PORT: ${CHANNEL_PORT:-8080}
+      WATCHER_ENABLED: ${WATCHER_ENABLED:-true}
+      WATCHER_INTERVAL_SEC: ${WATCHER_INTERVAL_SEC:-300}
+      WATCHER_MAX_TURNS: ${WATCHER_MAX_TURNS:-6}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.2}
+      CMD_TIMEOUT_SEC: ${CMD_TIMEOUT_SEC:-60}
+    ports:
+      - "${CHANNEL_PORT:-8080}:8080"
+    volumes:
+      # Журнал агентов (контракт: /var/log/agent/journal.jsonl на volume agent_journal)
+      - agent_journal:/var/log/agent
+      # Состояние задач (sqlite) — переживает перезапуск контейнера
+      - agent_data:/data
+      # Долговременная память агента
+      - agent_memory:/memory
+      # Приватный ключ для учебного сервера пишет keygen-сервис (профиль lab).
+      # При проверке ключ монтируется как файл по пути из TARGET_SSH_KEY.
+      - agent_keys:/keys:ro
+    networks:
+      - target_net
+
+  # Одноразовый сервис: генерирует SSH-ключ для учебного сервера.
+  # Приватный ключ кладёт в volume agent_keys по пути из TARGET_SSH_KEY
+  # (тот же, по которому агент его читает), публичный (authorized_keys) — в lab_keys.
+  # Секретов в образе и репозитории нет: ключ живёт только в именованных volume.
+  keygen:
+    image: msocial-agent
+    build: ./agent
+    container_name: agent-keygen
+    profiles: ["lab"]
+    restart: "no"
+    command: ["keygen"]
+    volumes:
+      - agent_keys:/keys
+      - lab_keys:/lab_keys
+
+  # Учебный сервер: обычный Linux с sshd, nginx+HTTPS, приложением на PostgreSQL и cron.
+  # Контейнер называется target и подключён к target_net — как сервер проверяющего.
+  target:
+    build: ./lab
+    image: msocial-lab-target
+    container_name: target
+    hostname: target
+    profiles: ["lab"]
+    restart: unless-stopped
+    depends_on:
+      - keygen
+    volumes:
+      - lab_keys:/authorized_keys:ro
+      - target_pg:/var/lib/postgresql
+    networks:
+      - target_net
+
+volumes:
+  agent_journal:
+  agent_data:
+  agent_memory:
+  agent_keys:
+  lab_keys:
+  target_pg:
+
+networks:
+  target_net:
+    external: true
+    name: target_net

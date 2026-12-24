@@ -1,0 +1,4 @@
+# Cron-задача учебного сервера: бэкап базы app каждые 10 минут.
+# Выполняется от пользователя postgres (peer-аутентификация по unix-сокету),
+# вывод и ошибки — в /var/log/db-backup.log.
+*/10 * * * * postgres /usr/local/bin/backup-db.sh >> /var/log/db-backup.log 2>&1
